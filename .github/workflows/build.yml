@@ -3,7 +3,7 @@ name: Build and test
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [verify-ci]
 
 permissions:
   contents: read
@@ -59,3 +59,58 @@ jobs:
         with:
           name: test-reports-${{ matrix.name }}
           path: ${{ matrix.dir }}/build/reports
+
+  local-setup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with: {distribution: temurin, java-version: '21'}
+      - uses: gradle/actions/setup-gradle@v6
+      - run: echo "MIFOS_SECURITY_ENCRYPTION_KEY=$(openssl rand -base64 32)" >> "$GITHUB_ENV"
+      - name: Documented steps, docker db + bootRun
+        env: {SPRING_SECURITY_USER_NAME: tester, SPRING_SECURITY_USER_PASSWORD: test}
+        run: |
+          docker compose -f docker-compose-mariadb.yml up -d --wait
+          ./gradlew bootRun > app.log 2>&1 &
+          for i in $(seq 90); do grep -q "Started CreditBureauApplication" app.log && break; grep -q "BUILD FAILED" app.log && break; sleep 2; done
+          grep -E "Tomcat started|Started CreditBureau|Access denied|refused|FAILED" app.log | head
+          grep -q "Started CreditBureauApplication" app.log
+          echo "health: $(curl -s -o /dev/null -w '%{http_code}' http://localhost:8081/actuator/health)"
+          echo "api: $(curl -s -u tester:test -w ' %{http_code}' http://localhost:8081/credit-bureaus)"
+          echo "unknown path: $(curl -s -u tester:test -o /dev/null -w '%{http_code}' http://localhost:8081/nope)"
+
+  local-setup-before-fix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with: {ref: main}
+      - uses: actions/setup-java@v6
+        with: {distribution: temurin, java-version: '21'}
+      - uses: gradle/actions/setup-gradle@v6
+      - run: echo "MIFOS_SECURITY_ENCRYPTION_KEY=$(openssl rand -base64 32)" >> "$GITHUB_ENV"
+      - name: Documented steps, docker db + bootRun
+        run: |
+          docker compose -f docker-compose-mariadb.yml up -d --wait
+          ./gradlew bootRun > app.log 2>&1 &
+          for i in $(seq 90); do grep -q "Started CreditBureauApplication" app.log && break; grep -q "BUILD FAILED" app.log && break; sleep 2; done
+          grep -E "Tomcat started|Started CreditBureau|Access denied|refused|FAILED" app.log | head
+          grep -q "Started CreditBureauApplication" app.log
+          echo "health: $(curl -s -o /dev/null -w '%{http_code}' http://localhost:8081/actuator/health)"
+
+  compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - run: echo "MIFOS_SECURITY_ENCRYPTION_KEY=$(openssl rand -base64 32)" >> "$GITHUB_ENV"
+      - name: docker compose up
+        run: docker compose up -d --build --wait || true
+      - if: always()
+        run: |
+          docker ps -a --format '{{.Names}} {{.Status}} {{.Ports}}'
+          docker logs creditbureau-plugin 2>&1 | grep -E "Tomcat started|Started CreditBureau|ERROR|denied" | cut -c1-200 | head
+          echo "health from host: $(curl -s -o /dev/null -w '%{http_code}' http://localhost:8081/actuator/health)"
+          docker inspect creditbureau-plugin --format '{{range .State.Health.Log}}{{.Output}}{{end}}' | tail -5
